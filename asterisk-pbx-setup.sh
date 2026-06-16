@@ -8,27 +8,38 @@
 
 set -e
 
-SERVER_IP=$(curl -s ifconfig.me)
-echo "Detected Server IP: $SERVER_IP"
+# =============================================================
+# Function: detect_server_ip
+# =============================================================
+detect_server_ip() {
+    curl -s ifconfig.me
+}
 
 # =============================================================
-# STEP 1 - System Update
+# Function: update_system
 # =============================================================
-echo "[1/6] Updating system..."
-apt-get update -y
-apt-get upgrade -y
+update_system() {
+    echo "[1/6] Updating system..."
+    apt-get update -y
+    apt-get upgrade -y
+}
 
 # =============================================================
-# STEP 2 - Install Asterisk & Fail2Ban
+# Function: install_packages
 # =============================================================
-echo "[2/6] Installing Asterisk and Fail2Ban..."
-DEBIAN_FRONTEND=noninteractive apt-get install -y asterisk fail2ban
+install_packages() {
+    echo "[2/6] Installing Asterisk and Fail2Ban..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y asterisk fail2ban
+}
 
 # =============================================================
-# STEP 3 - Configure SIP (sip.conf)
+# Function: generate_sip_conf
+#   Args: $1 = SERVER_IP
+#   Outputs the sip.conf content to stdout
 # =============================================================
-echo "[3/6] Configuring SIP extensions..."
-cat > /etc/asterisk/sip.conf << SIPEOF
+generate_sip_conf() {
+    local server_ip="${1:?SERVER_IP required}"
+    cat << SIPEOF
 [general]
 context=default
 bindport=5060
@@ -39,7 +50,7 @@ allow=ulaw
 allow=alaw
 allow=g722
 nat=force_rport,comedia
-externip=$SERVER_IP
+externip=$server_ip
 localnet=10.0.0.0/255.255.0.0
 directmedia=no
 canreinvite=no
@@ -92,12 +103,23 @@ canreinvite=no
 
 ; Add more users by copying above block (104, 105, etc.)
 SIPEOF
+}
 
 # =============================================================
-# STEP 4 - Configure Dialplan (extensions.conf)
+# Function: write_sip_conf
+#   Args: $1 = SERVER_IP
 # =============================================================
-echo "[4/6] Configuring dialplan..."
-cat > /etc/asterisk/extensions.conf << EXTEOF
+write_sip_conf() {
+    echo "[3/6] Configuring SIP extensions..."
+    generate_sip_conf "$1" > /etc/asterisk/sip.conf
+}
+
+# =============================================================
+# Function: generate_extensions_conf
+#   Outputs the extensions.conf content to stdout
+# =============================================================
+generate_extensions_conf() {
+    cat << EXTEOF
 [general]
 static=yes
 writeprotect=no
@@ -123,12 +145,22 @@ exten => 200,1,Answer()
 exten => 200,2,MeetMe(200,dq)
 exten => 200,3,Hangup()
 EXTEOF
+}
 
 # =============================================================
-# STEP 5 - Configure Voicemail (voicemail.conf)
+# Function: write_extensions_conf
 # =============================================================
-echo "[5/6] Configuring voicemail..."
-cat > /etc/asterisk/voicemail.conf << VMEOF
+write_extensions_conf() {
+    echo "[4/6] Configuring dialplan..."
+    generate_extensions_conf > /etc/asterisk/extensions.conf
+}
+
+# =============================================================
+# Function: generate_voicemail_conf
+#   Outputs the voicemail.conf content to stdout
+# =============================================================
+generate_voicemail_conf() {
+    cat << VMEOF
 [general]
 format=wav49|gsm|wav
 maxmsg=10
@@ -140,22 +172,34 @@ maxsecs=120
 103 => 1234,User-103
 ; Add more: ext => PIN,Name
 VMEOF
+}
 
 # =============================================================
-# STEP 6 - Firewall Setup (UFW)
+# Function: write_voicemail_conf
 # =============================================================
-echo "[6/6] Configuring firewall..."
-ufw allow 22/tcp
-ufw allow 5060/udp
-ufw allow 5060/tcp
-ufw allow 10000:20000/udp
-ufw --force enable
+write_voicemail_conf() {
+    echo "[5/6] Configuring voicemail..."
+    generate_voicemail_conf > /etc/asterisk/voicemail.conf
+}
 
 # =============================================================
-# STEP 7 - Fail2Ban for Asterisk & SSH
+# Function: setup_firewall
 # =============================================================
-echo "[7/7] Configuring Fail2Ban..."
-cat > /etc/fail2ban/jail.local << F2BEOF
+setup_firewall() {
+    echo "[6/6] Configuring firewall..."
+    ufw allow 22/tcp
+    ufw allow 5060/udp
+    ufw allow 5060/tcp
+    ufw allow 10000:20000/udp
+    ufw --force enable
+}
+
+# =============================================================
+# Function: generate_fail2ban_conf
+#   Outputs the jail.local content to stdout
+# =============================================================
+generate_fail2ban_conf() {
+    cat << F2BEOF
 [DEFAULT]
 bantime  = 86400
 findtime = 600
@@ -179,36 +223,75 @@ logpath  = /var/log/auth.log
 maxretry = 3
 bantime  = 86400
 F2BEOF
+}
 
 # =============================================================
-# Restart Services
+# Function: write_fail2ban_conf
 # =============================================================
-systemctl restart asterisk
-systemctl enable asterisk
-systemctl restart fail2ban
-systemctl enable fail2ban
+write_fail2ban_conf() {
+    echo "[7/7] Configuring Fail2Ban..."
+    generate_fail2ban_conf > /etc/fail2ban/jail.local
+}
 
 # =============================================================
-# Verify
+# Function: restart_services
 # =============================================================
-echo ""
-echo "============================================"
-echo " SETUP COMPLETE!"
-echo "============================================"
-echo " Asterisk Version : $(asterisk -V)"
-echo " Server IP        : $SERVER_IP"
-echo " SIP Port         : 5060"
-echo " RTP Ports        : 10000-20000"
-echo ""
-echo " Extensions Ready : 101, 102, 103"
-echo " Conference Room  : 200"
-echo ""
-echo " Asterisk Status  : $(systemctl is-active asterisk)"
-echo " Fail2Ban Status  : $(systemctl is-active fail2ban)"
-echo " Firewall Status  : $(ufw status | head -1)"
-echo "============================================"
-echo ""
-echo " NEXT STEP: Edit passwords in /etc/asterisk/sip.conf"
-echo " Change all CHANGE_THIS_PASSWORD to strong passwords"
-echo " Then run: asterisk -rx 'sip reload'"
-echo "============================================"
+restart_services() {
+    systemctl restart asterisk
+    systemctl enable asterisk
+    systemctl restart fail2ban
+    systemctl enable fail2ban
+}
+
+# =============================================================
+# Function: print_summary
+#   Args: $1 = SERVER_IP
+# =============================================================
+print_summary() {
+    local server_ip="${1:?SERVER_IP required}"
+    echo ""
+    echo "============================================"
+    echo " SETUP COMPLETE!"
+    echo "============================================"
+    echo " Asterisk Version : $(asterisk -V)"
+    echo " Server IP        : $server_ip"
+    echo " SIP Port         : 5060"
+    echo " RTP Ports        : 10000-20000"
+    echo ""
+    echo " Extensions Ready : 101, 102, 103"
+    echo " Conference Room  : 200"
+    echo ""
+    echo " Asterisk Status  : $(systemctl is-active asterisk)"
+    echo " Fail2Ban Status  : $(systemctl is-active fail2ban)"
+    echo " Firewall Status  : $(ufw status | head -1)"
+    echo "============================================"
+    echo ""
+    echo " NEXT STEP: Edit passwords in /etc/asterisk/sip.conf"
+    echo " Change all CHANGE_THIS_PASSWORD to strong passwords"
+    echo " Then run: asterisk -rx 'sip reload'"
+    echo "============================================"
+}
+
+# =============================================================
+# Main
+# =============================================================
+main() {
+    local SERVER_IP
+    SERVER_IP=$(detect_server_ip)
+    echo "Detected Server IP: $SERVER_IP"
+
+    update_system
+    install_packages
+    write_sip_conf "$SERVER_IP"
+    write_extensions_conf
+    write_voicemail_conf
+    setup_firewall
+    write_fail2ban_conf
+    restart_services
+    print_summary "$SERVER_IP"
+}
+
+# Only run main when executed directly, not when sourced
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
