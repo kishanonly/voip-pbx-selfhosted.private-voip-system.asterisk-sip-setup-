@@ -6,29 +6,112 @@
 #  Usage    : bash asterisk-pbx-setup.sh
 # =============================================================
 
-set -e
+set -euo pipefail
 
-SERVER_IP=$(curl -s ifconfig.me)
-echo "Detected Server IP: $SERVER_IP"
+LOG_FILE="/var/log/asterisk-pbx-setup.log"
+
+log_info() {
+    echo "$1"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] INFO: $1" >> "$LOG_FILE"
+}
+
+log_error() {
+    echo "ERROR: $1" >&2
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: $1" >> "$LOG_FILE"
+}
+
+cleanup_on_error() {
+    local exit_code=$?
+    local line_number=${1:-unknown}
+    log_error "Script failed at line $line_number with exit code $exit_code"
+    log_error "Check $LOG_FILE for details"
+    exit "$exit_code"
+}
+
+trap 'cleanup_on_error ${LINENO}' ERR
 
 # =============================================================
-# STEP 1 - System Update
+# PRE-FLIGHT CHECKS
 # =============================================================
-echo "[1/6] Updating system..."
-apt-get update -y
-apt-get upgrade -y
+if [[ $EUID -ne 0 ]]; then
+    log_error "This script must be run as root (use sudo)"
+    exit 1
+fi
+
+for cmd in curl apt-get systemctl; do
+    if ! command -v "$cmd" &>/dev/null; then
+        log_error "Required command not found: $cmd"
+        exit 1
+    fi
+done
+
+touch "$LOG_FILE" 2>/dev/null || {
+    log_error "Cannot write to log file: $LOG_FILE"
+    exit 1
+}
 
 # =============================================================
-# STEP 2 - Install Asterisk & Fail2Ban
+# STEP 1 - Detect Server IP
 # =============================================================
-echo "[2/6] Installing Asterisk and Fail2Ban..."
-DEBIAN_FRONTEND=noninteractive apt-get install -y asterisk fail2ban
+log_info "[1/8] Detecting server IP..."
+SERVER_IP=$(curl -s --max-time 10 ifconfig.me) || {
+    log_error "Failed to detect server IP (curl to ifconfig.me failed)"
+    log_error "Check your internet connection or set SERVER_IP manually"
+    exit 1
+}
+
+if [[ -z "$SERVER_IP" ]]; then
+    log_error "Server IP detection returned empty result"
+    log_error "Set SERVER_IP manually and re-run, or check network connectivity"
+    exit 1
+fi
+
+if ! [[ "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    log_error "Invalid server IP detected: '$SERVER_IP'"
+    exit 1
+fi
+
+log_info "Detected Server IP: $SERVER_IP"
 
 # =============================================================
-# STEP 3 - Configure SIP (sip.conf)
+# STEP 2 - System Update
 # =============================================================
-echo "[3/6] Configuring SIP extensions..."
-cat > /etc/asterisk/sip.conf << SIPEOF
+log_info "[2/8] Updating system..."
+if ! apt-get update -y >> "$LOG_FILE" 2>&1; then
+    log_error "apt-get update failed — check network and sources list"
+    exit 1
+fi
+
+if ! apt-get upgrade -y >> "$LOG_FILE" 2>&1; then
+    log_error "apt-get upgrade failed — check $LOG_FILE for details"
+    exit 1
+fi
+
+# =============================================================
+# STEP 3 - Install Asterisk & Fail2Ban
+# =============================================================
+log_info "[3/8] Installing Asterisk and Fail2Ban..."
+if ! DEBIAN_FRONTEND=noninteractive apt-get install -y asterisk fail2ban >> "$LOG_FILE" 2>&1; then
+    log_error "Package installation failed — check $LOG_FILE for details"
+    exit 1
+fi
+
+if ! command -v asterisk &>/dev/null; then
+    log_error "Asterisk binary not found after installation"
+    exit 1
+fi
+
+# =============================================================
+# STEP 4 - Configure SIP (sip.conf)
+# =============================================================
+log_info "[4/8] Configuring SIP extensions..."
+
+SIP_CONF="/etc/asterisk/sip.conf"
+if [[ -f "$SIP_CONF" ]]; then
+    cp "$SIP_CONF" "${SIP_CONF}.bak.$(date +%s)" || log_error "Could not backup $SIP_CONF (continuing anyway)"
+fi
+
+cat > "$SIP_CONF" << SIPEOF
 [general]
 context=default
 bindport=5060
@@ -93,11 +176,22 @@ canreinvite=no
 ; Add more users by copying above block (104, 105, etc.)
 SIPEOF
 
+if [[ ! -s "$SIP_CONF" ]]; then
+    log_error "Failed to write SIP configuration — $SIP_CONF is empty"
+    exit 1
+fi
+
 # =============================================================
-# STEP 4 - Configure Dialplan (extensions.conf)
+# STEP 5 - Configure Dialplan (extensions.conf)
 # =============================================================
-echo "[4/6] Configuring dialplan..."
-cat > /etc/asterisk/extensions.conf << EXTEOF
+log_info "[5/8] Configuring dialplan..."
+
+EXT_CONF="/etc/asterisk/extensions.conf"
+if [[ -f "$EXT_CONF" ]]; then
+    cp "$EXT_CONF" "${EXT_CONF}.bak.$(date +%s)" || log_error "Could not backup $EXT_CONF (continuing anyway)"
+fi
+
+cat > "$EXT_CONF" << EXTEOF
 [general]
 static=yes
 writeprotect=no
@@ -124,11 +218,22 @@ exten => 200,2,MeetMe(200,dq)
 exten => 200,3,Hangup()
 EXTEOF
 
+if [[ ! -s "$EXT_CONF" ]]; then
+    log_error "Failed to write dialplan configuration — $EXT_CONF is empty"
+    exit 1
+fi
+
 # =============================================================
-# STEP 5 - Configure Voicemail (voicemail.conf)
+# STEP 6 - Configure Voicemail (voicemail.conf)
 # =============================================================
-echo "[5/6] Configuring voicemail..."
-cat > /etc/asterisk/voicemail.conf << VMEOF
+log_info "[6/8] Configuring voicemail..."
+
+VM_CONF="/etc/asterisk/voicemail.conf"
+if [[ -f "$VM_CONF" ]]; then
+    cp "$VM_CONF" "${VM_CONF}.bak.$(date +%s)" || log_error "Could not backup $VM_CONF (continuing anyway)"
+fi
+
+cat > "$VM_CONF" << VMEOF
 [general]
 format=wav49|gsm|wav
 maxmsg=10
@@ -141,21 +246,42 @@ maxsecs=120
 ; Add more: ext => PIN,Name
 VMEOF
 
-# =============================================================
-# STEP 6 - Firewall Setup (UFW)
-# =============================================================
-echo "[6/6] Configuring firewall..."
-ufw allow 22/tcp
-ufw allow 5060/udp
-ufw allow 5060/tcp
-ufw allow 10000:20000/udp
-ufw --force enable
+if [[ ! -s "$VM_CONF" ]]; then
+    log_error "Failed to write voicemail configuration — $VM_CONF is empty"
+    exit 1
+fi
 
 # =============================================================
-# STEP 7 - Fail2Ban for Asterisk & SSH
+# STEP 7 - Firewall Setup (UFW)
 # =============================================================
-echo "[7/7] Configuring Fail2Ban..."
-cat > /etc/fail2ban/jail.local << F2BEOF
+log_info "[7/8] Configuring firewall..."
+
+if ! command -v ufw &>/dev/null; then
+    log_error "UFW is not installed — install it with: apt-get install ufw"
+    exit 1
+fi
+
+if ! ufw allow 22/tcp >> "$LOG_FILE" 2>&1; then
+    log_error "Failed to add UFW rule for SSH (port 22) — aborting firewall setup to prevent lockout"
+    exit 1
+fi
+
+ufw allow 5060/udp >> "$LOG_FILE" 2>&1 || log_error "Failed to add UFW rule for SIP UDP/5060 (non-fatal)"
+ufw allow 5060/tcp >> "$LOG_FILE" 2>&1 || log_error "Failed to add UFW rule for SIP TCP/5060 (non-fatal)"
+ufw allow 10000:20000/udp >> "$LOG_FILE" 2>&1 || log_error "Failed to add UFW rule for RTP range (non-fatal)"
+
+if ! ufw --force enable >> "$LOG_FILE" 2>&1; then
+    log_error "Failed to enable UFW firewall"
+    exit 1
+fi
+
+# =============================================================
+# STEP 8 - Fail2Ban for Asterisk & SSH
+# =============================================================
+log_info "[8/8] Configuring Fail2Ban..."
+
+F2B_CONF="/etc/fail2ban/jail.local"
+cat > "$F2B_CONF" << F2BEOF
 [DEFAULT]
 bantime  = 86400
 findtime = 600
@@ -180,22 +306,63 @@ maxretry = 3
 bantime  = 86400
 F2BEOF
 
+if [[ ! -s "$F2B_CONF" ]]; then
+    log_error "Failed to write Fail2Ban configuration — $F2B_CONF is empty"
+    exit 1
+fi
+
 # =============================================================
 # Restart Services
 # =============================================================
-systemctl restart asterisk
-systemctl enable asterisk
-systemctl restart fail2ban
-systemctl enable fail2ban
+log_info "Restarting services..."
+
+if ! systemctl restart asterisk; then
+    log_error "Failed to restart Asterisk — check: journalctl -u asterisk"
+    exit 1
+fi
+
+if ! systemctl enable asterisk >> "$LOG_FILE" 2>&1; then
+    log_error "Failed to enable Asterisk on boot"
+    exit 1
+fi
+
+if ! systemctl restart fail2ban; then
+    log_error "Failed to restart Fail2Ban — check: journalctl -u fail2ban"
+    exit 1
+fi
+
+if ! systemctl enable fail2ban >> "$LOG_FILE" 2>&1; then
+    log_error "Failed to enable Fail2Ban on boot"
+    exit 1
+fi
 
 # =============================================================
 # Verify
 # =============================================================
+log_info "Verifying installation..."
+
+ASTERISK_VERSION=$(asterisk -V 2>/dev/null) || ASTERISK_VERSION="UNKNOWN (asterisk -V failed)"
+ASTERISK_STATUS=$(systemctl is-active asterisk 2>/dev/null) || ASTERISK_STATUS="UNKNOWN"
+FAIL2BAN_STATUS=$(systemctl is-active fail2ban 2>/dev/null) || FAIL2BAN_STATUS="UNKNOWN"
+FIREWALL_STATUS=$(ufw status 2>/dev/null | head -1) || FIREWALL_STATUS="UNKNOWN"
+
+if [[ "$ASTERISK_STATUS" != "active" ]]; then
+    log_error "Asterisk is not running (status: $ASTERISK_STATUS)"
+    log_error "Debug with: journalctl -u asterisk --no-pager -n 50"
+    exit 1
+fi
+
+if [[ "$FAIL2BAN_STATUS" != "active" ]]; then
+    log_error "Fail2Ban is not running (status: $FAIL2BAN_STATUS)"
+    log_error "Debug with: journalctl -u fail2ban --no-pager -n 50"
+    exit 1
+fi
+
 echo ""
 echo "============================================"
 echo " SETUP COMPLETE!"
 echo "============================================"
-echo " Asterisk Version : $(asterisk -V)"
+echo " Asterisk Version : $ASTERISK_VERSION"
 echo " Server IP        : $SERVER_IP"
 echo " SIP Port         : 5060"
 echo " RTP Ports        : 10000-20000"
@@ -203,12 +370,17 @@ echo ""
 echo " Extensions Ready : 101, 102, 103"
 echo " Conference Room  : 200"
 echo ""
-echo " Asterisk Status  : $(systemctl is-active asterisk)"
-echo " Fail2Ban Status  : $(systemctl is-active fail2ban)"
-echo " Firewall Status  : $(ufw status | head -1)"
+echo " Asterisk Status  : $ASTERISK_STATUS"
+echo " Fail2Ban Status  : $FAIL2BAN_STATUS"
+echo " Firewall Status  : $FIREWALL_STATUS"
 echo "============================================"
 echo ""
 echo " NEXT STEP: Edit passwords in /etc/asterisk/sip.conf"
 echo " Change all CHANGE_THIS_PASSWORD to strong passwords"
 echo " Then run: asterisk -rx 'sip reload'"
 echo "============================================"
+echo ""
+echo " Full setup log: $LOG_FILE"
+echo "============================================"
+
+log_info "Setup completed successfully"
