@@ -6,9 +6,27 @@
 #  Usage    : bash asterisk-pbx-setup.sh
 # =============================================================
 
-set -e
+set -euo pipefail
 
-SERVER_IP=$(curl -s ifconfig.me)
+# --- Generate unique random passwords for each extension ---
+generate_password() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16; }
+generate_pin()      { tr -dc '0-9'      </dev/urandom | head -c 6;  }
+
+PASS_101=$(generate_password)
+PASS_102=$(generate_password)
+PASS_103=$(generate_password)
+PIN_101=$(generate_pin)
+PIN_102=$(generate_pin)
+PIN_103=$(generate_pin)
+CONF_PIN=$(generate_pin)
+
+SERVER_IP=$(curl -s https://ifconfig.me)
+
+# Basic validation: ensure we got an IP-like string
+if ! [[ "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "ERROR: Could not detect a valid public IP. Got: '$SERVER_IP'" >&2
+  exit 1
+fi
 echo "Detected Server IP: $SERVER_IP"
 
 # =============================================================
@@ -43,8 +61,10 @@ externip=$SERVER_IP
 localnet=10.0.0.0/255.255.0.0
 directmedia=no
 canreinvite=no
-strictrtp=no
-rtpchecksums=no
+strictrtp=yes
+rtpchecksums=yes
+allowguest=no
+alwaysauthreject=yes
 
 ; -------------------------------------------------------
 ; Add your extensions below
@@ -54,7 +74,7 @@ rtpchecksums=no
 [101]
 type=friend
 host=dynamic
-secret=CHANGE_THIS_PASSWORD
+secret=$PASS_101
 context=internal
 callerid=User-101 <101>
 disallow=all
@@ -67,7 +87,7 @@ canreinvite=no
 [102]
 type=friend
 host=dynamic
-secret=CHANGE_THIS_PASSWORD
+secret=$PASS_102
 context=internal
 callerid=User-102 <102>
 disallow=all
@@ -80,7 +100,7 @@ canreinvite=no
 [103]
 type=friend
 host=dynamic
-secret=CHANGE_THIS_PASSWORD
+secret=$PASS_103
 context=internal
 callerid=User-103 <103>
 disallow=all
@@ -100,7 +120,7 @@ echo "[4/6] Configuring dialplan..."
 cat > /etc/asterisk/extensions.conf << EXTEOF
 [general]
 static=yes
-writeprotect=no
+writeprotect=yes
 
 [internal]
 ; --- User Extensions ---
@@ -118,10 +138,15 @@ exten => 103,3,Hangup()
 
 ; Add more extensions here (copy above block)
 
-; --- Conference Room ---
+; --- Conference Room (PIN-protected) ---
 exten => 200,1,Answer()
-exten => 200,2,MeetMe(200,dq)
+exten => 200,2,MeetMe(200,dqp)
 exten => 200,3,Hangup()
+
+; --- Restrictive default context (drops all calls) ---
+[default]
+exten => _X.,1,NoOp(Dropping unauthenticated call to \${EXTEN})
+exten => _X.,n,Hangup()
 EXTEOF
 
 # =============================================================
@@ -135,11 +160,22 @@ maxmsg=10
 maxsecs=120
 
 [default]
-101 => 1234,User-101
-102 => 1234,User-102
-103 => 1234,User-103
+101 => $PIN_101,User-101
+102 => $PIN_102,User-102
+103 => $PIN_103,User-103
 ; Add more: ext => PIN,Name
 VMEOF
+
+# =============================================================
+# STEP 5b - Configure Conference (meetme.conf)
+# =============================================================
+echo "[5b/7] Configuring conference room..."
+cat > /etc/asterisk/meetme.conf << MEETEOF
+[general]
+
+[rooms]
+conf => 200,$CONF_PIN
+MEETEOF
 
 # =============================================================
 # STEP 6 - Firewall Setup (UFW)
@@ -147,7 +183,6 @@ VMEOF
 echo "[6/6] Configuring firewall..."
 ufw allow 22/tcp
 ufw allow 5060/udp
-ufw allow 5060/tcp
 ufw allow 10000:20000/udp
 ufw --force enable
 
@@ -208,7 +243,18 @@ echo " Fail2Ban Status  : $(systemctl is-active fail2ban)"
 echo " Firewall Status  : $(ufw status | head -1)"
 echo "============================================"
 echo ""
-echo " NEXT STEP: Edit passwords in /etc/asterisk/sip.conf"
-echo " Change all CHANGE_THIS_PASSWORD to strong passwords"
-echo " Then run: asterisk -rx 'sip reload'"
+echo " Generated SIP Passwords (SAVE THESE):"
+echo "   101 : $PASS_101"
+echo "   102 : $PASS_102"
+echo "   103 : $PASS_103"
+echo ""
+echo " Voicemail PINs:"
+echo "   101 : $PIN_101"
+echo "   102 : $PIN_102"
+echo "   103 : $PIN_103"
+echo ""
+echo " Conference PIN : $CONF_PIN"
+echo "============================================"
+echo " IMPORTANT: Save these credentials now."
+echo " They were randomly generated and are not stored elsewhere."
 echo "============================================"
