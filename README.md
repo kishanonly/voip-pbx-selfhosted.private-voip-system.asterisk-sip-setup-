@@ -48,7 +48,7 @@ Use any **SIP softphone app** (recommended: **Zoiper** — free on Android & iOS
 | Port | `5060` |
 | Transport | `UDP` |
 | Username | `101` (or 102, 103) |
-| Password | your password from sip.conf |
+| Password | (auto-generated — shown after setup) |
 
 **Zoiper username format:** `101@YOUR_SERVER_IP`
 
@@ -56,13 +56,13 @@ Use any **SIP softphone app** (recommended: **Zoiper** — free on Android & iOS
 
 ## Adding More Users
 
-Edit `/etc/asterisk/sip.conf` and add a new block:
+Edit `/etc/asterisk/sip.conf` and add a new block (use a strong, unique password):
 
 ```ini
 [104]
 type=friend
 host=dynamic
-secret=StrongPassword
+secret=<generate-a-strong-random-password>
 context=internal
 callerid=User-104 <104>
 disallow=all
@@ -124,7 +124,9 @@ asterisk -r
 
 ## Important Notes
 
-- Change all passwords in `sip.conf` before going live
+- The setup script **auto-generates unique passwords** for each extension and voicemail PIN — save them when displayed
+- The conference room (ext 200) requires a PIN, also auto-generated
+- Guest/unauthenticated SIP calls are **blocked by default**
 - This setup is for **internal calling only** — no calls to mobile/landline numbers
 - For external calling, a SIP trunk (e.g. Twilio) is needed separately
 
