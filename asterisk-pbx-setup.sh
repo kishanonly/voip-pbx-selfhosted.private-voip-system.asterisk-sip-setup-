@@ -8,30 +8,99 @@
 
 set -e
 
+# =============================================================
+# CONFIGURATION — Edit this section to add/remove extensions
+# =============================================================
+EXTENSIONS=(101 102 103)
+DEFAULT_PASSWORD="CHANGE_THIS_PASSWORD"
+VOICEMAIL_PIN="1234"
+CONFERENCE_ROOM=200
+SIP_PORT=5060
+RTP_PORT_START=10000
+RTP_PORT_END=20000
+
+# =============================================================
+# SHARED UTILITIES
+# =============================================================
+
+TOTAL_STEPS=7
+CURRENT_STEP=0
+
+log_step() {
+    CURRENT_STEP=$((CURRENT_STEP + 1))
+    echo "[$CURRENT_STEP/$TOTAL_STEPS] $1"
+}
+
+manage_service() {
+    local service="$1"
+    systemctl restart "$service"
+    systemctl enable "$service"
+}
+
+generate_sip_extension() {
+    local ext="$1"
+    local password="$2"
+    cat <<EOF
+
+[$ext]
+type=friend
+host=dynamic
+secret=$password
+context=internal
+callerid=User-$ext <$ext>
+disallow=all
+allow=ulaw
+allow=alaw
+nat=force_rport,comedia
+directmedia=no
+canreinvite=no
+EOF
+}
+
+generate_dialplan_entry() {
+    local ext="$1"
+    cat <<EOF
+exten => $ext,1,Dial(SIP/$ext,30)
+exten => $ext,2,VoiceMail($ext@default)
+exten => $ext,3,Hangup()
+
+EOF
+}
+
+generate_voicemail_entry() {
+    local ext="$1"
+    local pin="$2"
+    echo "$ext => $pin,User-$ext"
+}
+
+# =============================================================
+# MAIN SCRIPT
+# =============================================================
+
 SERVER_IP=$(curl -s ifconfig.me)
 echo "Detected Server IP: $SERVER_IP"
 
 # =============================================================
 # STEP 1 - System Update
 # =============================================================
-echo "[1/6] Updating system..."
+log_step "Updating system..."
 apt-get update -y
 apt-get upgrade -y
 
 # =============================================================
 # STEP 2 - Install Asterisk & Fail2Ban
 # =============================================================
-echo "[2/6] Installing Asterisk and Fail2Ban..."
+log_step "Installing Asterisk and Fail2Ban..."
 DEBIAN_FRONTEND=noninteractive apt-get install -y asterisk fail2ban
 
 # =============================================================
 # STEP 3 - Configure SIP (sip.conf)
 # =============================================================
-echo "[3/6] Configuring SIP extensions..."
-cat > /etc/asterisk/sip.conf << SIPEOF
+log_step "Configuring SIP extensions..."
+cat > /etc/asterisk/sip.conf <<SIPEOF
 [general]
 context=default
-bindport=5060
+bindport=$SIP_PORT
 bindaddr=0.0.0.0
 transport=udp
 disallow=all
@@ -47,115 +116,75 @@ strictrtp=no
 rtpchecksums=no
 
 ; -------------------------------------------------------
-; Add your extensions below
-; Copy this block and change the number for each user
+; Extensions — auto-generated from EXTENSIONS array
 ; -------------------------------------------------------
-
-[101]
-type=friend
-host=dynamic
-secret=CHANGE_THIS_PASSWORD
-context=internal
-callerid=User-101 <101>
-disallow=all
-allow=ulaw
-allow=alaw
-nat=force_rport,comedia
-directmedia=no
-canreinvite=no
-
-[102]
-type=friend
-host=dynamic
-secret=CHANGE_THIS_PASSWORD
-context=internal
-callerid=User-102 <102>
-disallow=all
-allow=ulaw
-allow=alaw
-nat=force_rport,comedia
-directmedia=no
-canreinvite=no
-
-[103]
-type=friend
-host=dynamic
-secret=CHANGE_THIS_PASSWORD
-context=internal
-callerid=User-103 <103>
-disallow=all
-allow=ulaw
-allow=alaw
-nat=force_rport,comedia
-directmedia=no
-canreinvite=no
-
-; Add more users by copying above block (104, 105, etc.)
 SIPEOF
+
+for ext in "${EXTENSIONS[@]}"; do
+    generate_sip_extension "$ext" "$DEFAULT_PASSWORD" >> /etc/asterisk/sip.conf
+done
+
+echo "" >> /etc/asterisk/sip.conf
+echo "; Add more users by adding extension numbers to EXTENSIONS array" >> /etc/asterisk/sip.conf
 
 # =============================================================
 # STEP 4 - Configure Dialplan (extensions.conf)
 # =============================================================
-echo "[4/6] Configuring dialplan..."
-cat > /etc/asterisk/extensions.conf << EXTEOF
+log_step "Configuring dialplan..."
+cat > /etc/asterisk/extensions.conf <<EXTEOF
 [general]
 static=yes
 writeprotect=no
 
 [internal]
-; --- User Extensions ---
-exten => 101,1,Dial(SIP/101,30)
-exten => 101,2,VoiceMail(101@default)
-exten => 101,3,Hangup()
+; --- User Extensions (auto-generated) ---
+EXTEOF
 
-exten => 102,1,Dial(SIP/102,30)
-exten => 102,2,VoiceMail(102@default)
-exten => 102,3,Hangup()
+for ext in "${EXTENSIONS[@]}"; do
+    generate_dialplan_entry "$ext" >> /etc/asterisk/extensions.conf
+done
 
-exten => 103,1,Dial(SIP/103,30)
-exten => 103,2,VoiceMail(103@default)
-exten => 103,3,Hangup()
-
-; Add more extensions here (copy above block)
-
+cat >> /etc/asterisk/extensions.conf <<EXTEOF
 ; --- Conference Room ---
-exten => 200,1,Answer()
-exten => 200,2,MeetMe(200,dq)
-exten => 200,3,Hangup()
+exten => $CONFERENCE_ROOM,1,Answer()
+exten => $CONFERENCE_ROOM,2,MeetMe($CONFERENCE_ROOM,dq)
+exten => $CONFERENCE_ROOM,3,Hangup()
 EXTEOF
 
 # =============================================================
 # STEP 5 - Configure Voicemail (voicemail.conf)
 # =============================================================
-echo "[5/6] Configuring voicemail..."
-cat > /etc/asterisk/voicemail.conf << VMEOF
+log_step "Configuring voicemail..."
+cat > /etc/asterisk/voicemail.conf <<VMEOF
 [general]
 format=wav49|gsm|wav
 maxmsg=10
 maxsecs=120
 
 [default]
-101 => 1234,User-101
-102 => 1234,User-102
-103 => 1234,User-103
-; Add more: ext => PIN,Name
 VMEOF
+
+for ext in "${EXTENSIONS[@]}"; do
+    generate_voicemail_entry "$ext" "$VOICEMAIL_PIN" >> /etc/asterisk/voicemail.conf
+done
+
+echo "; Add more: ext => PIN,Name" >> /etc/asterisk/voicemail.conf
 
 # =============================================================
 # STEP 6 - Firewall Setup (UFW)
 # =============================================================
-echo "[6/6] Configuring firewall..."
+log_step "Configuring firewall..."
 ufw allow 22/tcp
-ufw allow 5060/udp
-ufw allow 5060/tcp
-ufw allow 10000:20000/udp
+ufw allow ${SIP_PORT}/udp
+ufw allow ${SIP_PORT}/tcp
+ufw allow ${RTP_PORT_START}:${RTP_PORT_END}/udp
 ufw --force enable
 
 # =============================================================
 # STEP 7 - Fail2Ban for Asterisk & SSH
 # =============================================================
-echo "[7/7] Configuring Fail2Ban..."
-cat > /etc/fail2ban/jail.local << F2BEOF
+log_step "Configuring Fail2Ban..."
+cat > /etc/fail2ban/jail.local <<F2BEOF
 [DEFAULT]
 bantime  = 86400
 findtime = 600
@@ -164,7 +193,7 @@ ignoreip = 127.0.0.1/8
 
 [asterisk]
 enabled  = true
-port     = 5060,5061
+port     = $SIP_PORT,5061
 protocol = udp
 filter   = asterisk
 logpath  = /var/log/asterisk/messages
@@ -183,10 +212,8 @@ F2BEOF
 # =============================================================
 # Restart Services
 # =============================================================
-systemctl restart asterisk
-systemctl enable asterisk
-systemctl restart fail2ban
-systemctl enable fail2ban
+manage_service asterisk
+manage_service fail2ban
 
 # =============================================================
 # Verify
@@ -197,11 +224,11 @@ echo " SETUP COMPLETE!"
 echo "============================================"
 echo " Asterisk Version : $(asterisk -V)"
 echo " Server IP        : $SERVER_IP"
-echo " SIP Port         : 5060"
-echo " RTP Ports        : 10000-20000"
+echo " SIP Port         : $SIP_PORT"
+echo " RTP Ports        : $RTP_PORT_START-$RTP_PORT_END"
 echo ""
-echo " Extensions Ready : 101, 102, 103"
-echo " Conference Room  : 200"
+echo " Extensions Ready : ${EXTENSIONS[*]}"
+echo " Conference Room  : $CONFERENCE_ROOM"
 echo ""
 echo " Asterisk Status  : $(systemctl is-active asterisk)"
 echo " Fail2Ban Status  : $(systemctl is-active fail2ban)"
@@ -209,6 +236,6 @@ echo " Firewall Status  : $(ufw status | head -1)"
 echo "============================================"
 echo ""
 echo " NEXT STEP: Edit passwords in /etc/asterisk/sip.conf"
-echo " Change all CHANGE_THIS_PASSWORD to strong passwords"
+echo " Change all $DEFAULT_PASSWORD to strong passwords"
 echo " Then run: asterisk -rx 'sip reload'"
 echo "============================================"
